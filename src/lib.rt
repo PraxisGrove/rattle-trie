@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-trie`: Pure-Rattle Compressed Radix/Patricia Trie & Parameterized HTTP URL Router.
+//!
+//! Provides:
+//! - Path-compressed byte **RadixTrie<V>** (`insert`, `get`, `longest_prefix`, `scan_prefix`)
+//! - Parameterized **PathRouter<V>** supporting static segments, `:param` captures & `*wildcard` catch-alls
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Debug)]
+struct RadixNode<V> {
+    prefix: Vec<u8>,
+    value: Option<V>,
+    children: Vec<RadixNode<V>>,
+}
+
+impl<V> RadixNode<V> {
+    fn new(prefix: Vec<u8>, value: Option<V>) -> RadixNode<V> {
+        RadixNode {
+            prefix,
+            value,
+            children: Vec::new(),
+        }
+    }
+}
+
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let mut i = 0usize;
+    let lim = a.len().min(b.len());
+    while i < lim && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+/// Space-efficient compressed Patricia / Radix Trie over arbitrary byte keys.
+#[derive(Clone, Debug)]
+pub struct RadixTrie<V: Clone> {
+    root: RadixNode<V>,
+    len: usize,
+}
+
+impl<V: Clone> RadixTrie<V> {
+    pub fn new() -> RadixTrie<V> {
+        RadixTrie {
+            root: RadixNode::new(Vec::new(), None),
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn insert(&mut self, key: &[u8], val: V) -> Option<V> {
+        let prev = Self::insert_at(&mut self.root, key, val);
+        if prev.is_none() {
+            self.len += 1;
+        }
+        prev
+    }
+
+    fn insert_at(node: &mut RadixNode<V>, rem: &[u8], val: V) -> Option<V> {
+        if rem.is_empty() {
+            return node.value.replace(val);
+        }
+        let first = rem[0];
+        if let Some(pos) = node.children.iter().position(|c| !c.prefix.is_empty() && c.prefix[0] == first) {
+            let cpl = common_prefix_len(&node.children[pos].prefix, rem);
+            let child_plen = node.children[pos].prefix.len();
+            if cpl == child_plen {
+                return Self::insert_at(&mut node.children[pos], &rem[cpl..], val);
+            }
+            // Split existing edge at `cpl`
+            let mut old_child = node.children.remove(pos);
+            let shared = old_child.prefix[..cpl].to_vec();
+            old_child.prefix = old_child.prefix[cpl..].to_vec();
+            let mut split_node = RadixNode::new(shared, None);
+            split_node.children.push(old_child);
+            if cpl == rem.len() {
+                split_node.value = Some(val);
+            } else {
+                split_node
+                    .children
+                    .push(RadixNode::new(rem[cpl..].to_vec(), Some(val)));
+            }
+            node.children.push(split_node);
+            return None;
+        }
+        node.children.push(RadixNode::new(rem.to_vec(), Some(val)));
+        None
+    }
+
+    pub fn get(&self, key: &[u8]) -> Option<&V> {
+        let mut cur = &self.root;
+        let mut rem = key;
+        while !rem.is_empty() {
+            let child = cur
+                .children
+                .iter()
+                .find(|c| rem.starts_with(&c.prefix))?;
+            rem = &rem[child.prefix.len()..];
+            cur = child;
+        }
+        cur.value.as_ref()
+    }
+
+    /// Finds the longest registered prefix of `query`, returning `(matched_len, &value)`.
+    pub fn longest_prefix(&self, query: &[u8]) -> Option<(usize, &V)> {
+        let mut cur = &self.root;
+        let mut matched = 0usize;
+        let mut best: Option<(usize, &V)> = cur.value.as_ref().map(|v| (0, v));
+        let mut rem = query;
+        while !rem.is_empty() {
+            let Some(child) = cur.children.iter().find(|c| rem.starts_with(&c.prefix)) else {
+                break;
+            };
+            matched += child.prefix.len();
+            rem = &rem[child.prefix.len()..];
+            cur = child;
+            if let Some(v) = cur.value.as_ref() {
+                best = Some((matched, v));
+            }
+        }
+        best
+    }
+
+    /// Returns all `(key, value)` pairs whose key begins with `prefix`.
+    pub fn scan_prefix(&self, prefix: &[u8]) -> Vec<(Vec<u8>, V)> {
+        let mut cur = &self.root;
+        let mut built = Vec::new();
+        let mut rem = prefix;
+        while !rem.is_empty() {
+            let Some(child) = cur.children.iter().find(|c| !c.prefix.is_empty() && c.prefix[0] == rem[0]) else {
+                return Vec::new();
+            };
+            if rem.len() <= child.prefix.len() {
+                if child.prefix.starts_with(rem) {
+                    built.extend_from_slice(&child.prefix);
+                    cur = child;
+                    break;
+                } else {
+                    return Vec::new();
+                }
+            } else if rem.starts_with(&child.prefix) {
+                built.extend_from_slice(&child.prefix);
+                rem = &rem[child.prefix.len()..];
+                cur = child;
+            } else {
+                return Vec::new();
+            }
+        }
+        let mut out = Vec::new();
+        Self::collect_subtree(cur, &mut built, &mut out);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    fn collect_subtree(node: &RadixNode<V>, path: &mut Vec<u8>, out: &mut Vec<(Vec<u8>, V)>) {
+        if let Some(v) = &node.value {
+            out.push((path.clone(), v.clone()));
+        }
+        for ch in &node.children {
+            let save = path.len();
+            path.extend_from_slice(&ch.prefix);
+            Self::collect_subtree(ch, path, out);
+            path.truncate(save);
+        }
+    }
+}
+
+impl<V: Clone> Default for RadixTrie<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Segment-aware HTTP URL Router supporting exact literals, `:param`, and `*wildcard` suffixes.
+#[derive(Clone, Debug)]
+pub struct PathRouter<V: Clone> {
+    routes: Vec<(Vec<String>, V)>,
+}
+
+impl<V: Clone> PathRouter<V> {
+    pub fn new() -> PathRouter<V> {
+        PathRouter { routes: Vec::new() }
+    }
+
+    pub fn add_route(&mut self, pattern: &str, handler: V) {
+        let segs: Vec<String> = pattern
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        self.routes.push((segs, handler));
+    }
+
+    /// Matches `path` returning `(&handler, captured_params)` (preferring static over `:param` over `*wild`).
+    pub fn match_path(&self, path: &str) -> Option<(&V, Vec<(String, String)>)> {
+        let clean = path.split('?').next().unwrap_or(path);
+        let segs: Vec<&str> = clean
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut best: Option<(u32, &V, Vec<(String, String)>)> = None;
+        for (pat, handler) in &self.routes {
+            let mut params = Vec::new();
+            let mut score = 0u32;
+            let mut matched = true;
+            let mut i = 0usize;
+            while i < pat.len() {
+                let p = &pat[i];
+                if let Some(wname) = p.strip_prefix('*') {
+                    let rest = if i < segs.len() {
+                        segs[i..].join("/")
+                    } else {
+                        String::new()
+                    };
+                    params.push((String::from(wname), rest));
+                    score += 1;
+                    i = segs.len();
+                    break;
+                }
+                if i >= segs.len() {
+                    matched = false;
+                    break;
+                }
+                if let Some(pname) = p.strip_prefix(':') {
+                    params.push((String::from(pname), String::from(segs[i])));
+                    score += 10;
+                } else if p == segs[i] {
+                    score += 100;
+                } else {
+                    matched = false;
+                    break;
+                }
+                i += 1;
+            }
+            if matched && i == segs.len() {
+                let replace = match &best {
+                    None => true,
+                    Some((b_score, _, _)) => score > *b_score,
+                };
+                if replace {
+                    best = Some((score, handler, params));
+                }
+            }
+        }
+        best.map(|(_, h, p)| (h, p))
+    }
+}
+
+impl<V: Clone> Default for PathRouter<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radix_trie_longest_prefix_scan_and_parameterized_router() {
+        let mut trie: RadixTrie<&str> = RadixTrie::new();
+        trie.insert(b"/api", "api_root");
+        trie.insert(b"/api/v1/markets", "markets");
+        trie.insert(b"/api/v1/markets/depth", "depth");
+        trie.insert(b"/api/v1/orders", "orders");
+
+        assert_eq!(trie.get(b"/api/v1/markets"), Some(&"markets"));
+        assert_eq!(trie.longest_prefix(b"/api/v1/markets/klines"), Some((15, &"markets")));
+        let prefixed = trie.scan_prefix(b"/api/v1/m");
+        assert_eq!(prefixed.len(), 2);
+
+        let mut router: PathRouter<&str> = PathRouter::new();
+        router.add_route("/api/v1/markets/:symbol/klines/:interval", "get_kline");
+        router.add_route("/api/v1/markets/featured", "get_featured");
+        router.add_route("/static/*filepath", "serve_asset");
+
+        let (h1, p1) = router.match_path("/api/v1/markets/MODEL_A/klines/4h?limit=50").unwrap();
+        assert_eq!(*h1, "get_kline");
+        assert_eq!(
+            p1,
+            vec![
+                (String::from("symbol"), String::from("MODEL_A")),
+                (String::from("interval"), String::from("4h"))
+            ]
+        );
+        let (h2, _) = router.match_path("/api/v1/markets/featured").unwrap();
+        assert_eq!(*h2, "get_featured");
+        let (h3, p3) = router.match_path("/static/docs/v1/spec.json").unwrap();
+        assert_eq!(*h3, "serve_asset");
+        assert_eq!(p3[0].1, "docs/v1/spec.json");
+    }
+}
